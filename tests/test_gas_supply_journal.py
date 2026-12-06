@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from gas_cylinder_recall.core.gas_wal_store import compute_canonical_hash
 from gas_cylinder_recall.cylinder_rrf_merger.contracts import (
     MergedCylinderCandidate,
     MergedRecallOutcome,
@@ -63,6 +64,44 @@ def _make_outcome(query_id: str, config_hash: str, rule_version: int) -> MergedR
         deliverable_pool=(deliv,),
         blocked_intercepts=(blk,),
         ndcg_at_k=1.0,
+    )
+
+
+def _make_overflow_outcome(query_id: str, config_hash: str, rule_version: int) -> MergedRecallOutcome:
+    """Build an outcome with 1 delivered, 2 deferred-overflow, 0 blocked cylinders."""
+    base = _make_outcome(query_id, config_hash, rule_version)
+    delivered = base.deliverable_pool[0]
+    overflow = tuple(
+        MergedCylinderCandidate(
+            cylinder_id=cid,
+            depot_code="SUZ-FAB1",
+            species_code="N2",
+            purity_code="5N",
+            volume_code="40L",
+            valve_code="QF-2A",
+            sparse_rank=rank,
+            dense_rank=rank,
+            rrf_base_score=0.03,
+            ips_debiased_score=0.031,
+            calibrated_prob=0.4,
+            match_logit=2.0,
+            deliverable=True,
+            reason_codes=("COMPLIANT_DELIVERABLE", "TOP_K_OVERFLOW_DEFERRED"),
+        )
+        for cid, rank in (("CYL-OVR-A", 2), ("CYL-OVR-B", 3))
+    )
+    return MergedRecallOutcome(
+        query_id=query_id,
+        config_hash=config_hash,
+        rule_version=rule_version,
+        status_code="DELIVERABLE_POOL_READY",
+        ood_rejected=False,
+        free_energy=-3.2,
+        total_candidates_evaluated=3,
+        deliverable_pool=(delivered,),
+        blocked_intercepts=(),
+        ndcg_at_k=1.0,
+        overflow_deferred=overflow,
     )
 
 
@@ -162,6 +201,100 @@ class TestGasSupplyJournal(unittest.TestCase):
         loaded = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertEqual(loaded["summary"]["total_deliverable"], 0)
         self.assertEqual(loaded["entries"], [])
+
+    def test_overflow_entry_conservation_and_digest(self) -> None:
+        """Overflow cylinders reconcile in conservation and are digest-traceable per entry."""
+        entry = self.journal.record_outcome(_make_overflow_outcome("Q-OVR-1", "hash-v1", 1))
+        # total == deliverable + blocked + overflow (overflow never counted as blocked)
+        self.assertTrue(entry.conservation_ok)
+        self.assertEqual(entry.deliverable_count, 1)
+        self.assertEqual(entry.blocked_count, 0)
+        self.assertEqual(entry.overflow_count, 2)
+        self.assertEqual(entry.overflow_cylinder_ids, ("CYL-OVR-A", "CYL-OVR-B"))
+        self.assertEqual(
+            entry.overflow_digest,
+            compute_canonical_hash(["CYL-OVR-A", "CYL-OVR-B"]),
+        )
+
+        recent = self.journal.get_recent_entries(limit=5)
+        self.assertEqual(recent[0]["overflow_count"], 2)
+        self.assertEqual(recent[0]["overflow_cylinder_ids"], ["CYL-OVR-A", "CYL-OVR-B"])
+
+    def test_overflow_rollup_aggregates_repeated_peak_requests(self) -> None:
+        """Repeated top-k-capped requests at one depot fold into a single rollup bucket."""
+        for idx in range(3):
+            self.journal.record_outcome(_make_overflow_outcome(f"Q-PEAK-{idx}", "hash-v1", 1))
+
+        rollups = self.journal.get_overflow_rollup(depot_code="SUZ-FAB1")
+        # One aggregate row absorbs all 3 peak requests (no per-bottle ledger writes)
+        self.assertEqual(len(rollups), 1)
+        roll = rollups[0]
+        self.assertEqual(roll["event_count"], 3)
+        self.assertEqual(roll["deferred_total"], 6)
+        self.assertEqual(roll["cylinder_ids"], ["CYL-OVR-A", "CYL-OVR-B"])
+        self.assertEqual(roll["rollup_digest"], compute_canonical_hash(["CYL-OVR-A", "CYL-OVR-B"]))
+        self.assertEqual(roll["first_query_id"], "Q-PEAK-0")
+        self.assertEqual(roll["last_query_id"], "Q-PEAK-2")
+
+        # Journal still holds one full-fidelity entry per request
+        self.assertEqual(len(self.journal.get_recent_entries(limit=10)), 3)
+
+    def test_overflow_rollup_unions_new_cylinders_across_events(self) -> None:
+        """Rollup unions distinct deferred IDs and tracks them under one digest."""
+        self.journal.record_outcome(_make_overflow_outcome("Q-U-1", "hash-v1", 1))
+        extra = _make_overflow_outcome("Q-U-2", "hash-v1", 1)
+        new_overflow = MergedCylinderCandidate(
+            cylinder_id="CYL-OVR-C",
+            depot_code="SUZ-FAB1",
+            species_code="N2",
+            purity_code="5N",
+            volume_code="40L",
+            valve_code="QF-2A",
+            sparse_rank=4,
+            dense_rank=4,
+            rrf_base_score=0.029,
+            ips_debiased_score=0.03,
+            calibrated_prob=0.3,
+            match_logit=1.9,
+            deliverable=True,
+            reason_codes=("COMPLIANT_DELIVERABLE", "TOP_K_OVERFLOW_DEFERRED"),
+        )
+        expanded = MergedRecallOutcome(
+            query_id=extra.query_id,
+            config_hash=extra.config_hash,
+            rule_version=extra.rule_version,
+            status_code=extra.status_code,
+            ood_rejected=extra.ood_rejected,
+            free_energy=extra.free_energy,
+            total_candidates_evaluated=4,
+            deliverable_pool=extra.deliverable_pool,
+            blocked_intercepts=extra.blocked_intercepts,
+            ndcg_at_k=extra.ndcg_at_k,
+            overflow_deferred=extra.overflow_deferred + (new_overflow,),
+        )
+        self.journal.record_outcome(expanded)
+
+        rollups = self.journal.get_overflow_rollup(depot_code="SUZ-FAB1")
+        self.assertEqual(len(rollups), 1)
+        self.assertEqual(rollups[0]["event_count"], 2)
+        self.assertEqual(rollups[0]["deferred_total"], 5)
+        self.assertEqual(rollups[0]["cylinder_ids"], ["CYL-OVR-A", "CYL-OVR-B", "CYL-OVR-C"])
+
+    def test_export_includes_overflow_totals_and_rollups(self) -> None:
+        """Atomic snapshot export carries overflow totals and depot rollup buckets."""
+        self.journal.record_outcome(_make_overflow_outcome("Q-EXP-OVR", "hash-v1", 1))
+        out_path = Path(self._tmpdir.name) / "exports" / "ledger_overflow.json"
+        res = self.journal.export_snapshot(out_path, limit=10)
+
+        self.assertEqual(res.summary_stats["total_overflow"], 2)
+        self.assertEqual(res.summary_stats["overflow_rollup_count"], 1)
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["summary"]["total_overflow"], 2)
+        self.assertEqual(len(loaded["overflow_rollups"]), 1)
+        self.assertEqual(
+            loaded["overflow_rollups"][0]["cylinder_ids"],
+            ["CYL-OVR-A", "CYL-OVR-B"],
+        )
 
 
 if __name__ == "__main__":

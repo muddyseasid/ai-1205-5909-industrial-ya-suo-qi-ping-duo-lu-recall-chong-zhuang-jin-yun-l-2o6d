@@ -30,6 +30,11 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
         "summary": "Roll back hazmat embargo rules to prior version",
     },
     {"method": "GET", "path": "/api/v1/gas/journal/recent", "summary": "Fetch recent supply audit entries"},
+    {
+        "method": "GET",
+        "path": "/api/v1/gas/journal/overflow",
+        "summary": "Fetch aggregated per-depot overflow rollup buckets for audits",
+    },
 )
 
 
@@ -107,6 +112,27 @@ class GasRecallRequestHandler(BaseHTTPRequestHandler):
                     "config_hash": snap.config_hash,
                     "count": len(entries),
                     "entries": entries,
+                },
+            )
+            return
+
+        if parsed.path == "/api/v1/gas/journal/overflow":
+            qs = parse_qs(parsed.query)
+            limit = int(qs.get("limit", ["50"])[0])
+            depot = qs.get("depot_code", [None])[0]
+            with server.state_lock:
+                rollups = server.pipeline.supply_journal.get_overflow_rollup(
+                    depot_code=depot,
+                    limit=limit,
+                )
+                snap = server.pipeline.rule_vault.get_active_policy()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "rule_version": snap.version,
+                    "config_hash": snap.config_hash,
+                    "count": len(rollups),
+                    "overflow_rollups": rollups,
                 },
             )
             return

@@ -38,10 +38,11 @@ PYTHONPATH=src python3 -m gas_cylinder_recall.server --host 0.0.0.0 --port 8000
 
 - `GET /healthz`：健康检查、SQLite WAL 模式、当前规则版本与 `config_hash`
 - `GET /routes`：列出所有已注册路由
-- `POST /api/v1/gas/recall`：执行多路召回、合规拦截、RRF 融合与台账记录
-- `POST /api/v1/gas/hazmat/publish`：基于 `expected_version` 乐观锁发布新禁运规则（版本冲突返回 `409 Conflict`）
+- `POST /api/v1/gas/recall`：执行多路召回、合规拦截、RRF 融合与台账记录（按采购请求 `top_k` 截顶，落选合规瓶记入 `overflow_deferred`）
+- `POST /api/v1/gas/hazmat/publish`：基于 `expected_version` 乐观锁发布新禁运规则（版本冲突返回 `409 Conflict`）；`calibration_override` 可一并切换 `sparse_weight/dense_weight/top_k` 融合权重
 - `POST /api/v1/gas/hazmat/rollback`：回滚规则版本并向全部订阅模块广播 `config_hash`
 - `GET /api/v1/gas/journal/recent`：查询 SQLite WAL 中的近期台账记录
+- `GET /api/v1/gas/journal/overflow`：按仓库查询落选瓶聚合留账桶（`(depot, config_hash, 日)` 粒度，复核用）
 
 ## Docker Compose 部署
 

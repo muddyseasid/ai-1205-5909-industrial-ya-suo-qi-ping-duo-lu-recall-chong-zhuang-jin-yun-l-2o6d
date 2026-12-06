@@ -36,12 +36,16 @@
 | 置信度校准与分布外拒识 | 分布外奇异气体或异常高压查询被强行高置信召回；直觉处理易导致：未校准原始分直接放行，对未知气体给出高匹配概率 | 温度缩放校准配合亥姆霍兹自由能 `E(x) = -T * LogSumExp(z/T)` 触发 `OOD_QUERY_REJECTED` | `src/gas_cylinder_recall/cylinder_rrf_merger/rrf_calibrated_merger.py:59` | `tests/test_cylinder_rrf_merger.py::TestCylinderRrfMerger::test_temperature_calibration_and_ood_energy_rejection` |
 | 多路异构分数融合与位置纠偏 | BM25 稀疏分（`0..30`）与余弦稠密分（`-1..1`）直接相加及头部位置偏置；直觉处理易导致：稀疏分数尺度垄断排序，高质尾部钢瓶因历史曝光少被埋没 | 采用纯秩次 RRF 融合保障常数倍放缩不变性，并用有界 IPS 逆倾向加权提升尾部高质候选 | `src/gas_cylinder_recall/cylinder_rrf_merger/rrf_calibrated_merger.py:160` | `tests/test_cylinder_rrf_merger.py::TestCylinderRrfMerger::test_rrf_constant_scaling_invariance_and_ips_debiasing` |
 | 版本与参数变更缓存自动失效 | 发布/回滚禁运令后下游门禁、融合缓存与台账仍复用旧配置；直觉处理易导致：仅更新规则表未使下游缓存失效，造成规则切换错位 | 发布/回滚/熔断生成新 `config_hash` 并同步广播至 M4/M5/M7，清空旧缓存并校验哈希一致 | `src/gas_cylinder_recall/hazmat_rule_vault/rule_wal_vault.py:189` | `tests/test_end_to_end.py::TestEndToEndGasCylinderRecall::test_cross_module_version_propagation_on_publish_and_rollback` |
+| 采购条数上限与全量对账 | 合规瓶超出采购请求 `top_k` 时直接截断会使落选瓶从台账消失、守恒校验破裂，或误并入禁运拦截清单 | 接口按 `min(query.top_k, config.top_k)` 截断可配送池；落选瓶转入 `overflow_deferred` 第三池（保持 `deliverable=true`，追加 `TOP_K_OVERFLOW_DEFERRED`），守恒式扩展为 `total == deliverable + blocked + overflow` | `src/gas_cylinder_recall/cylinder_rrf_merger/rrf_calibrated_merger.py:246` | `tests/test_cylinder_rrf_merger.py::TestCylinderRrfMerger::test_request_top_k_caps_deliverable_and_defers_overflow` |
+| 高峰落选瓶留账写放大 | 同仓高峰连续 `top_k=1` 请求若逐瓶留档，每次请求追加 N 行台账，写入量随请求数线性放大且复核难以归集 | 每条台账仅写落选计数+排序 ID+SHA-256 摘要；`supply_overflow_rollup` 按 `(depot, config_hash, 日)` UPSERT 聚合落选瓶并集，与台账行同事务提交，复核按仓库单行查询 | `src/gas_cylinder_recall/core/gas_wal_store.py:470` `src/gas_cylinder_recall/gas_supply_journal/supply_audit.py:48` | `tests/test_gas_supply_journal.py::TestGasSupplyJournal::test_overflow_rollup_aggregates_repeated_peak_requests` |
+| 稀疏/稠密权重策略化切换 | 融合权重硬编码在本地配置时，调权须重启且接口与台账指纹错位；直觉处理易导致新旧权重混用、融合次序不一致 | `calibration_override` 支持 `sparse_weight/dense_weight/top_k` 覆盖，发布生成新 `config_hash` 并广播，融合次序按新权重重算，接口与台账一次性切换到同一策略指纹 | `src/gas_cylinder_recall/cylinder_rrf_merger/service.py:68` | `tests/test_cylinder_rrf_merger.py::TestCylinderRrfMerger::test_policy_weight_overrides_recompute_fusion_order` |
 
 ## 4. 核心不变式与一致性约束
 
-- 数量守恒不变量：每次召回裁决严格满足 `total_candidates_evaluated == len(deliverable_pool) + len(blocked_intercepts)`。
+- 数量守恒不变量：每次召回裁决严格满足 `total_candidates_evaluated == len(deliverable_pool) + len(blocked_intercepts) + len(overflow_deferred)`；落选瓶（`TOP_K_OVERFLOW_DEFERRED`）保持合规属性，绝不计入禁运拦截。
 - 数值对齐与放缩不变性：极端 Logits（`±500`）下 `stable_softmax` 相对 `Decimal` 精确参考最大误差 `< 1e-6`；正数倍放缩稀疏分数不改变 RRF 排序与融合得分。
-- 跨模块配置一致性：任意禁运发布、回滚或熔断后，`hydrotest_hazmat_gate`、`cylinder_rrf_merger` 与 `gas_supply_journal` 的 `active_config_hash` 与规则库严格一致。
+- 跨模块配置一致性：任意禁运发布、回滚或熔断后，`hydrotest_hazmat_gate`、`cylinder_rrf_merger` 与 `gas_supply_journal` 的 `active_config_hash` 与规则库严格一致；`sparse_weight / dense_weight` 等融合权重随 `calibration_override` 一并纳入 `config_hash`，接口与台账在同一指纹下重算融合次序。
+- 落选瓶留账聚合性：同一 `(depot_code, config_hash, bucket_day)` 内任意多次截顶请求只产生 1 行 `supply_overflow_rollup` 聚合记录，`cylinder_ids` 为落选瓶并集、`rollup_digest` 为并集 SHA-256，复核可按仓库直接检索。
 
 ## 5. 运行边界与非目标范围
 

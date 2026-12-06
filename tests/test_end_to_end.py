@@ -243,6 +243,138 @@ class TestEndToEndGasCylinderRecall(unittest.TestCase):
             self.assertEqual(exp.entry_count, 1)
             self.assertTrue(export_file.exists())
 
+    def test_peak_hour_single_item_requests_and_atomic_weight_switch(self) -> None:
+        """Peak top_k=1 requests defer overflow into depot rollups; weight publish switches fingerprint."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline = GasCylinderPipeline(db_path=Path(tmpdir) / "e2e_peak.db")
+            v1_snap = pipeline.rule_vault.get_active_policy()
+
+            # Same depot receives 3 consecutive single-item procurement requests at peak
+            for idx in range(3):
+                outcome, entry = pipeline.execute_recall(
+                    {
+                        "query_id": f"Q-PEAK-{idx}",
+                        "raw_query": "5N 氮气 40L QF-2A 15MPa",
+                        "target_depot": "SUZ-FAB1",
+                        "requested_pressure_mpa": 15.0,
+                        "query_ts": "2026-12-05T10:00:00Z",
+                        "top_k": 1,
+                    }
+                )
+                # Interface returns exactly the requested single cylinder
+                self.assertEqual(len(outcome.deliverable_pool), 1)
+                self.assertEqual(outcome.status_code, "DELIVERABLE_POOL_READY")
+                # Remaining compliant cylinders are deferred overflow, not embargoed
+                self.assertEqual(len(outcome.overflow_deferred), 2)
+                self.assertEqual(len(outcome.blocked_intercepts), 0)
+                self.assertTrue(outcome.conservation_valid())
+                self.assertTrue(entry.conservation_ok)
+                self.assertEqual(entry.overflow_count, 2)
+                for cand in outcome.overflow_deferred:
+                    self.assertTrue(cand.deliverable)
+                    self.assertIn("TOP_K_OVERFLOW_DEFERRED", cand.reason_codes)
+
+            # Audit surface: one aggregated rollup row absorbs all 3 peak requests
+            rollups = pipeline.supply_journal.get_overflow_rollup(depot_code="SUZ-FAB1")
+            self.assertEqual(len(rollups), 1)
+            roll = rollups[0]
+            self.assertEqual(roll["event_count"], 3)
+            self.assertEqual(roll["deferred_total"], 6)
+            self.assertEqual(roll["cylinder_ids"], ["CYL-SUZ-001", "CYL-SUZ-002"])
+            self.assertEqual(roll["config_hash"], v1_snap.config_hash)
+
+            # Policy publish updates sparse/dense fusion weights under a new config_hash
+            new_policy = v1_snap.to_payload_dict()
+            new_policy["calibration_override"] = dict(
+                v1_snap.calibration_override,
+                sparse_weight=2.0,
+                dense_weight=0.0,
+            )
+            pub = pipeline.publish_hazmat_policy(
+                expected_version=v1_snap.version,
+                new_policy=new_policy,
+                change_note="peak reweight publish",
+            )
+            v2_hash = pub.snapshot.config_hash
+            self.assertNotEqual(v2_hash, v1_snap.config_hash)
+            # Fusion weights recomputed; interface and ledger bound to the same fingerprint
+            self.assertEqual(pipeline.rrf_merger.active_config.sparse_weight, 2.0)
+            self.assertEqual(pipeline.rrf_merger.active_config.dense_weight, 0.0)
+            self.assertEqual(pipeline.rrf_merger.active_config_hash, v2_hash)
+            self.assertEqual(pipeline.supply_journal.active_config_hash, v2_hash)
+            self.assertEqual(pipeline.hazmat_gate.active_config_hash, v2_hash)
+
+            # First recall after publish: fusion scores recomputed under new weights and
+            # the journal strict-checks the identical config_hash (atomic switch).
+            out_v2, entry_v2 = pipeline.execute_recall(
+                {
+                    "query_id": "Q-PEAK-3",
+                    "raw_query": "5N 氮气 40L QF-2A 15MPa",
+                    "target_depot": "SUZ-FAB1",
+                    "requested_pressure_mpa": 15.0,
+                    "query_ts": "2026-12-05T10:00:00Z",
+                    "top_k": 1,
+                }
+            )
+            self.assertEqual(out_v2.config_hash, v2_hash)
+            self.assertEqual(entry_v2.config_hash, v2_hash)
+            self.assertTrue(entry_v2.conservation_ok)
+            self.assertEqual(len(out_v2.deliverable_pool), 1)
+            self.assertEqual(len(out_v2.overflow_deferred), 2)
+            # Recomputed fusion scores differ from the pre-publish weighting
+            pre_scores = {c.cylinder_id: c.rrf_base_score for c in outcome.deliverable_pool}
+            post_scores = {c.cylinder_id: c.rrf_base_score for c in out_v2.deliverable_pool}
+            self.assertNotEqual(pre_scores, post_scores)
+
+            # Rollups are versioned by config_hash: the v2 deferral opens a new bucket
+            rollups_v2 = pipeline.supply_journal.get_overflow_rollup(
+                depot_code="SUZ-FAB1", config_hash=v2_hash
+            )
+            self.assertEqual(len(rollups_v2), 1)
+            self.assertEqual(rollups_v2[0]["event_count"], 1)
+            rollups_all = pipeline.supply_journal.get_overflow_rollup(depot_code="SUZ-FAB1")
+            self.assertEqual(len(rollups_all), 2)
+
+    def test_live_http_server_overflow_rollup_endpoint(self) -> None:
+        """Verify GET /api/v1/gas/journal/overflow exposes aggregated deferral buckets."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv = create_server(host="127.0.0.1", port=0, db_path=Path(tmpdir) / "http_ovr.db")
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for idx in range(2):
+                    st_q, rec = _http_json(
+                        f"{base}/api/v1/gas/recall",
+                        method="POST",
+                        body={
+                            "query_id": f"Q-HTTP-OVR-{idx}",
+                            "raw_query": "5N 氮气 40L QF-2A 15MPa",
+                            "target_depot": "SUZ-FAB1",
+                            "requested_pressure_mpa": 15.0,
+                            "query_ts": "2026-12-05T10:00:00Z",
+                            "top_k": 1,
+                        },
+                    )
+                    self.assertEqual(st_q, 200)
+                    self.assertEqual(rec["deliverable_count"], 1)
+                    self.assertEqual(rec["overflow_count"], 2)
+                    self.assertTrue(rec["conservation_ok"])
+
+                st_o, ovr = _http_json(f"{base}/api/v1/gas/journal/overflow?depot_code=SUZ-FAB1")
+                self.assertEqual(st_o, 200)
+                self.assertEqual(ovr["count"], 1)
+                bucket = ovr["overflow_rollups"][0]
+                self.assertEqual(bucket["event_count"], 2)
+                self.assertEqual(bucket["deferred_total"], 4)
+                self.assertEqual(bucket["cylinder_ids"], ["CYL-SUZ-001", "CYL-SUZ-002"])
+                self.assertEqual(bucket["config_hash"], ovr["config_hash"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

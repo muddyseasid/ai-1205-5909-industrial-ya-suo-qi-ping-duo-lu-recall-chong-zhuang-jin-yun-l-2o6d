@@ -151,6 +151,8 @@ def serialize_outcome(outcome: MergedRecallOutcome, entry: SupplyJournalEntry) -
         "total_candidates_evaluated": outcome.total_candidates_evaluated,
         "deliverable_count": len(outcome.deliverable_pool),
         "blocked_count": len(outcome.blocked_intercepts),
+        "overflow_count": len(outcome.overflow_deferred),
+        "overflow_digest": entry.overflow_digest,
         "ndcg_at_k": outcome.ndcg_at_k,
         "conservation_ok": entry.conservation_ok,
         "journal_entry_id": entry.entry_id,
@@ -180,6 +182,16 @@ def serialize_outcome(outcome: MergedRecallOutcome, entry: SupplyJournalEntry) -
                 "overlap_flags": list(c.overlap_flags),
             }
             for c in outcome.blocked_intercepts
+        ],
+        "overflow_deferred": [
+            {
+                "cylinder_id": c.cylinder_id,
+                "depot_code": c.depot_code,
+                "species_code": c.species_code,
+                "ips_debiased_score": c.ips_debiased_score,
+                "reason_codes": list(c.reason_codes),
+            }
+            for c in outcome.overflow_deferred
         ],
     }
 

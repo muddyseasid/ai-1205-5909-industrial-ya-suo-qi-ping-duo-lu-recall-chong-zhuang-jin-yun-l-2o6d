@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from decimal import Decimal, getcontext
 from typing import Iterable, Sequence
 
@@ -114,6 +115,14 @@ def _compute_ips_multiplier(exposure_pos: int, click_rate: float, ips_eta: float
     return 1.0 + 0.18 * quality_gate * (inv_propensity - 1.0)
 
 
+OVERFLOW_DEFERRED_REASON = "TOP_K_OVERFLOW_DEFERRED"
+
+
+def resolve_effective_top_k(request_top_k: int, config_top_k: int) -> int:
+    """Cap the deliverable pool by the procurement request limit bounded by system ceiling."""
+    return max(0, min(int(request_top_k), int(config_top_k)))
+
+
 def fuse_and_calibrate_candidates(
     query: DecodedGasQuery,
     sparse_hits: Iterable[SparseRecallHit],
@@ -144,6 +153,7 @@ def fuse_and_calibrate_candidates(
             deliverable_pool=(),
             blocked_intercepts=(),
             ndcg_at_k=0.0,
+            overflow_deferred=(),
             diagnostics={"empty_reason": status, "sparse_hits": 0, "dense_hits": 0},
         )
 
@@ -229,14 +239,24 @@ def fuse_and_calibrate_candidates(
         )
 
     candidates.sort(key=lambda c: (-c.ips_debiased_score, c.cylinder_id))
-    deliverable = tuple(c for c in candidates if c.deliverable)[: config.top_k]
+
+    # The recall interface returns at most the procurement request's item limit
+    # (bounded by the system ceiling). Compliant cylinders beyond the cap are
+    # deferred overflow: still deliverable, never counted as hazmat-blocked.
+    effective_top_k = resolve_effective_top_k(query.top_k, config.top_k)
+    compliant = [c for c in candidates if c.deliverable]
+    deliverable = tuple(compliant[:effective_top_k])
+    overflow = tuple(
+        replace(c, reason_codes=c.reason_codes + (OVERFLOW_DEFERRED_REASON,))
+        for c in compliant[effective_top_k:]
+    )
     blocked = tuple(c for c in candidates if not c.deliverable)
 
     if ood_rejected:
         status_code = "OOD_QUERY_REJECTED"
-    elif not deliverable and blocked:
+    elif not deliverable and not overflow and blocked:
         status_code = "ALL_BLOCKED_BY_HAZMAT"
-    elif deliverable:
+    elif deliverable or overflow:
         status_code = "DELIVERABLE_POOL_READY"
     else:
         status_code = "EMPTY_CANDIDATE_POOL"
@@ -255,11 +275,17 @@ def fuse_and_calibrate_candidates(
         deliverable_pool=deliverable,
         blocked_intercepts=blocked,
         ndcg_at_k=ndcg,
+        overflow_deferred=overflow,
         diagnostics={
             "sparse_count": len(sparse_by_id),
             "dense_count": len(dense_by_id),
             "calibration_temperature": config.calibration_temperature,
             "ood_energy_threshold": config.ood_energy_threshold,
             "rrf_k": config.rrf_k,
+            "sparse_weight": config.sparse_weight,
+            "dense_weight": config.dense_weight,
+            "request_top_k": query.top_k,
+            "effective_top_k": effective_top_k,
+            "overflow_count": len(overflow),
         },
     )

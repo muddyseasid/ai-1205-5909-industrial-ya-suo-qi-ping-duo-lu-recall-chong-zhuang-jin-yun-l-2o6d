@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 
 from gas_cylinder_recall.cylinder_rrf_merger.contracts import RrfMergerConfig
 from gas_cylinder_recall.cylinder_rrf_merger.rrf_calibrated_merger import compute_ndcg_safe
@@ -231,6 +232,102 @@ class TestCylinderRrfMerger(unittest.TestCase):
         self.assertEqual(CylinderRrfMergerService.compute_ece([], [], num_bins=5), 0.0)
         ece = CylinderRrfMergerService.compute_ece([0.99, 0.01], [1, 0], num_bins=10)
         self.assertLess(ece, 0.02)
+
+    def test_request_top_k_caps_deliverable_and_defers_overflow(self) -> None:
+        """Procurement request limit caps the pool; excess compliant cylinders become overflow."""
+        catalog, verdicts = _make_catalog_and_verdicts()
+        query = _make_query()
+        self.assertEqual(query.top_k, 5)
+        capped_query = replace(query, top_k=1)
+        sparse = [
+            SparseRecallHit("CYL-HEAD", "SUZ-FAB1", 12.5, rank=1, matched_terms=("SP:N2",)),
+            SparseRecallHit("CYL-TAIL-GOLD", "SUZ-FAB1", 12.1, rank=2, matched_terms=("SP:N2",)),
+        ]
+        dense = [
+            DenseRecallHit("CYL-TAIL-GOLD", "SUZ-FAB1", 0.96, rank=1, valve_code="CGA-580", pressure_delta_mpa=0.0, raw_logit=4.32),
+            DenseRecallHit("CYL-HEAD", "SUZ-FAB1", 0.92, rank=2, valve_code="CGA-580", pressure_delta_mpa=0.0, raw_logit=4.14),
+        ]
+        merger = CylinderRrfMergerService(RrfMergerConfig(rrf_k=60, top_k=10))
+        out = merger.merge(capped_query, sparse, dense, catalog, verdicts, use_cache=False)
+
+        # Interface honors the request limit of 1 even though the system ceiling is 10
+        self.assertEqual(len(out.deliverable_pool), 1)
+        self.assertEqual(out.status_code, "DELIVERABLE_POOL_READY")
+        # The remaining compliant cylinder is deferred overflow, never hazmat-blocked
+        self.assertEqual(len(out.overflow_deferred), 1)
+        self.assertEqual(len(out.blocked_intercepts), 0)
+        overflow_cyl = out.overflow_deferred[0]
+        self.assertTrue(overflow_cyl.deliverable)
+        self.assertIn("TOP_K_OVERFLOW_DEFERRED", overflow_cyl.reason_codes)
+        self.assertNotIn(overflow_cyl.cylinder_id, [c.cylinder_id for c in out.blocked_intercepts])
+        # Full-candidate reconciliation: total == deliverable + blocked + overflow
+        self.assertTrue(out.conservation_valid())
+        self.assertEqual(out.total_candidates_evaluated, 2)
+        self.assertEqual(out.diagnostics["effective_top_k"], 1)
+        self.assertEqual(out.diagnostics["overflow_count"], 1)
+
+    def test_policy_weight_overrides_recompute_fusion_order(self) -> None:
+        """Publishing sparse/dense weight overrides recomputes the fused ranking order."""
+        c_a = DecodedCylinderRecord(
+            cylinder_id="CYL-A", lot_code="L1", depot_code="SUZ-FAB1", species_code="N2",
+            purity_code="6N", volume_code="47L", valve_code="CGA-580", working_pressure_mpa=15.0,
+            hazard_class="inert", last_hydrotest_ts="2024-01-01T00:00:00Z",
+            next_hydrotest_due_ts="2029-01-01T00:00:00Z",
+            historical_exposure_pos=1, historical_click_rate=0.0,
+        )
+        c_b = DecodedCylinderRecord(
+            cylinder_id="CYL-B", lot_code="L2", depot_code="SUZ-FAB1", species_code="N2",
+            purity_code="6N", volume_code="47L", valve_code="CGA-580", working_pressure_mpa=15.0,
+            hazard_class="inert", last_hydrotest_ts="2024-01-01T00:00:00Z",
+            next_hydrotest_due_ts="2029-01-01T00:00:00Z",
+            historical_exposure_pos=1, historical_click_rate=0.0,
+        )
+        catalog = {"CYL-A": c_a, "CYL-B": c_b}
+        verdicts = {
+            cid: CylinderComplianceVerdict(
+                cylinder_id=cid, depot_code="SUZ-FAB1", species_code="N2", deliverable=True,
+                reason_codes=("COMPLIANT_DELIVERABLE",), matched_rule_ids=(),
+                hydrotest_window=("2024-01-01T00:00:00Z", "2029-01-01T00:00:00Z"),
+            )
+            for cid in catalog
+        }
+        query = _make_query()
+        # CYL-A wins the sparse path (rank 1), CYL-B wins the dense path (rank 1)
+        sparse = [
+            SparseRecallHit("CYL-A", "SUZ-FAB1", 12.5, rank=1, matched_terms=("SP:N2",)),
+            SparseRecallHit("CYL-B", "SUZ-FAB1", 11.9, rank=2, matched_terms=("SP:N2",)),
+        ]
+        dense = [
+            DenseRecallHit("CYL-B", "SUZ-FAB1", 0.97, rank=1, valve_code="CGA-580", pressure_delta_mpa=0.0, raw_logit=4.4),
+            DenseRecallHit("CYL-A", "SUZ-FAB1", 0.66, rank=5, valve_code="CGA-580", pressure_delta_mpa=0.0, raw_logit=2.9),
+        ]
+        merger = CylinderRrfMergerService(
+            RrfMergerConfig(rrf_k=60, sparse_weight=1.0, dense_weight=0.0, top_k=10)
+        )
+        out_sparse_only = merger.merge(query, sparse, dense, catalog, verdicts, use_cache=False)
+        self.assertEqual(out_sparse_only.deliverable_pool[0].cylinder_id, "CYL-A")
+
+        # Policy publish flips the fusion weights to dense-only via calibration_override
+        snap = HazmatPolicySnapshot(
+            version=2,
+            config_hash="hash-v2",
+            circuit_breaker_open=False,
+            default_hydrotest_cycle_years={"inert": 5},
+            embargo_rules=(),
+            calibration_override={"sparse_weight": 0.0, "dense_weight": 2.0},
+        )
+        merger.on_config_hash_event(
+            ConfigHashPropagationEvent(
+                version=2, config_hash="hash-v2", event_type="PUBLISH",
+                target_modules=("cylinder_rrf_merger",), snapshot=snap,
+                broadcast_at="2026-12-05T10:00:00Z",
+            )
+        )
+        self.assertEqual(merger.active_config.sparse_weight, 0.0)
+        self.assertEqual(merger.active_config.dense_weight, 2.0)
+        out_dense_only = merger.merge(query, sparse, dense, catalog, verdicts, use_cache=False)
+        self.assertEqual(out_dense_only.deliverable_pool[0].cylinder_id, "CYL-B")
+        self.assertEqual(out_dense_only.config_hash, "hash-v2")
 
 
 if __name__ == "__main__":

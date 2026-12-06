@@ -155,6 +155,23 @@ class GasWalStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_supply_journal_recorded ON supply_audit_journal(recorded_at DESC)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS supply_overflow_rollup (
+                    depot_code TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    bucket_day TEXT NOT NULL,
+                    event_count INTEGER NOT NULL,
+                    deferred_total INTEGER NOT NULL,
+                    cylinder_ids_json TEXT NOT NULL,
+                    rollup_digest TEXT NOT NULL,
+                    first_query_id TEXT NOT NULL,
+                    last_query_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (depot_code, config_hash, bucket_day)
+                )
+                """
+            )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -403,8 +420,18 @@ class GasWalStore:
         finally:
             conn.close()
 
-    def append_journal_entry(self, entry: dict[str, Any]) -> None:
-        """Persist a supply journal entry inside a BEGIN IMMEDIATE transaction."""
+    def append_journal_entry(
+        self,
+        entry: dict[str, Any],
+        overflow_segments: tuple[dict[str, Any], ...] = (),
+    ) -> None:
+        """Persist a supply journal entry plus depot overflow rollups in one transaction.
+
+        Each overflow segment carries {depot_code, bucket_day, cylinder_ids, config_hash,
+        query_id, recorded_at}; segments are merged into the per-(depot, hash, day) rollup
+        row so peak-hour capped requests update a single aggregate row instead of
+        writing one ledger row per deferred cylinder.
+        """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -430,10 +457,110 @@ class GasWalStore:
                     entry["recorded_at"],
                 ),
             )
+            for segment in overflow_segments:
+                self._merge_overflow_rollup(conn, segment)
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _merge_overflow_rollup(conn: sqlite3.Connection, segment: dict[str, Any]) -> None:
+        """Union one query's deferred cylinder IDs into the depot/day rollup bucket."""
+        depot = str(segment["depot_code"])
+        config_hash = str(segment["config_hash"])
+        bucket_day = str(segment["bucket_day"])
+        new_ids = sorted(str(cid) for cid in segment["cylinder_ids"])
+        query_id = str(segment["query_id"])
+        recorded_at = str(segment["recorded_at"])
+
+        row = conn.execute(
+            """
+            SELECT event_count, deferred_total, cylinder_ids_json, first_query_id
+            FROM supply_overflow_rollup
+            WHERE depot_code = ? AND config_hash = ? AND bucket_day = ?
+            """,
+            (depot, config_hash, bucket_day),
+        ).fetchone()
+        if row is None:
+            merged_ids = new_ids
+            event_count = 1
+            deferred_total = len(new_ids)
+            first_query_id = query_id
+        else:
+            existing_ids = json.loads(row["cylinder_ids_json"])
+            merged_ids = sorted(set(existing_ids) | set(new_ids))
+            event_count = int(row["event_count"]) + 1
+            deferred_total = int(row["deferred_total"]) + len(new_ids)
+            first_query_id = str(row["first_query_id"])
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO supply_overflow_rollup
+            (depot_code, config_hash, bucket_day, event_count, deferred_total,
+             cylinder_ids_json, rollup_digest, first_query_id, last_query_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                depot,
+                config_hash,
+                bucket_day,
+                event_count,
+                deferred_total,
+                json.dumps(merged_ids, ensure_ascii=False),
+                compute_canonical_hash(merged_ids),
+                first_query_id,
+                query_id,
+                recorded_at,
+            ),
+        )
+
+    def fetch_overflow_rollup(
+        self,
+        depot_code: str | None = None,
+        config_hash: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch aggregated overflow rollup buckets for audit reconciliation."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if depot_code is not None:
+            clauses.append("depot_code = ?")
+            params.append(depot_code)
+        if config_hash is not None:
+            clauses.append("config_hash = ?")
+            params.append(config_hash)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT depot_code, config_hash, bucket_day, event_count, deferred_total,
+                       cylinder_ids_json, rollup_digest, first_query_id, last_query_id, updated_at
+                FROM supply_overflow_rollup
+                {where}
+                ORDER BY updated_at DESC, depot_code ASC
+                LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+            return [
+                {
+                    "depot_code": str(r["depot_code"]),
+                    "config_hash": str(r["config_hash"]),
+                    "bucket_day": str(r["bucket_day"]),
+                    "event_count": int(r["event_count"]),
+                    "deferred_total": int(r["deferred_total"]),
+                    "cylinder_ids": list(json.loads(r["cylinder_ids_json"])),
+                    "rollup_digest": str(r["rollup_digest"]),
+                    "first_query_id": str(r["first_query_id"]),
+                    "last_query_id": str(r["last_query_id"]),
+                    "updated_at": str(r["updated_at"]),
+                }
+                for r in rows
+            ]
         finally:
             conn.close()
 

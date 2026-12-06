@@ -41,7 +41,7 @@ class MergedCylinderCandidate:
 
 @dataclass(frozen=True)
 class MergedRecallOutcome:
-    """Complete fusion output splitting deliverable pool and blocked hazmat intercepts."""
+    """Complete fusion output splitting deliverable pool, overflow deferrals, and blocked intercepts."""
 
     query_id: str
     config_hash: str
@@ -53,12 +53,15 @@ class MergedRecallOutcome:
     deliverable_pool: tuple[MergedCylinderCandidate, ...]
     blocked_intercepts: tuple[MergedCylinderCandidate, ...]
     ndcg_at_k: float
+    overflow_deferred: tuple[MergedCylinderCandidate, ...] = field(default_factory=tuple)
     diagnostics: dict[str, object] = field(default_factory=dict)
 
     def conservation_valid(self) -> bool:
-        """Check total evaluated candidates equals deliverable plus blocked."""
+        """Check total evaluated candidates equals deliverable plus blocked plus overflow."""
         return self.total_candidates_evaluated == (
-            len(self.deliverable_pool) + len(self.blocked_intercepts)
+            len(self.deliverable_pool)
+            + len(self.blocked_intercepts)
+            + len(self.overflow_deferred)
         )
 
     def summary_counts(self) -> dict[str, int]:
@@ -67,4 +70,5 @@ class MergedRecallOutcome:
             "total_evaluated": self.total_candidates_evaluated,
             "deliverable": len(self.deliverable_pool),
             "blocked": len(self.blocked_intercepts),
+            "overflow": len(self.overflow_deferred),
         }

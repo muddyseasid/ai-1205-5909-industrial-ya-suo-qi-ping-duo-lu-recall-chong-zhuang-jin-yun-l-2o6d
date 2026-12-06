@@ -30,4 +30,5 @@
 
 1. `hazmat_rule_revisions`：存储不可变规则版本快照与 `config_hash`（SHA-256），由 `BEGIN IMMEDIATE` 事务保证单活版本与乐观锁。
 2. `config_hash_broadcasts`：记录每次 `PUBLISH / ROLLBACK / CIRCUIT_BREAK` 向 `hydrotest_hazmat_gate`、`cylinder_rrf_merger`、`gas_supply_journal` 广播的版本哈希事件。
-3. `supply_audit_journal`：记录每次检索裁决的 `deliverable_count`、`blocked_count`、`ood_rejected`、`config_hash` 与守恒校验结果，支持原子 JSON 导出（先写同目录临时文件再 `os.replace`）。
+3. `supply_audit_journal`：记录每次检索裁决的 `deliverable_count`、`blocked_count`、`overflow_count`、`ood_rejected`、`config_hash` 与守恒校验结果（`total == deliverable + blocked + overflow`），落选瓶以排序 ID 列表 `overflow_cylinder_ids` 与 `overflow_digest`（SHA-256）紧凑留档，支持原子 JSON 导出（先写同目录临时文件再 `os.replace`）。
+4. `supply_overflow_rollup`：按 `(depot_code, config_hash, bucket_day)` 主键聚合落选瓶留账；`event_count` 为截顶请求次数、`deferred_total` 为落选瓶次总数、`cylinder_ids_json` 为落选瓶并集、`rollup_digest` 为并集 SHA-256。与台账行在同一 `BEGIN IMMEDIATE` 事务内 UPSERT，同仓高峰连续 `top_k=1` 请求仅更新单行，复核可按仓库/指纹直接查询落选瓶集合。

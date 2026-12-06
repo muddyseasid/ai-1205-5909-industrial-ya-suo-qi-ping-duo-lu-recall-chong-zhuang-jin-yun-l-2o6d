@@ -72,10 +72,12 @@ class CylinderRrfMergerService:
             self._active_hash = snapshot.config_hash
             self._active_version = snapshot.version
             ov = snapshot.calibration_override
+            # Sparse/dense fusion weights are policy-driven: publishing new weights
+            # recomputes the fusion order under the same broadcast config_hash.
             self._active_config = RrfMergerConfig(
                 rrf_k=int(ov.get("rrf_k", self._base_config.rrf_k)),
-                sparse_weight=self._base_config.sparse_weight,
-                dense_weight=self._base_config.dense_weight,
+                sparse_weight=float(ov.get("sparse_weight", self._base_config.sparse_weight)),
+                dense_weight=float(ov.get("dense_weight", self._base_config.dense_weight)),
                 ips_eta=float(ov.get("ips_eta", self._base_config.ips_eta)),
                 calibration_temperature=float(
                     ov.get("calibration_temperature", self._base_config.calibration_temperature)
@@ -83,7 +85,7 @@ class CylinderRrfMergerService:
                 ood_energy_threshold=float(
                     ov.get("ood_energy_threshold", self._base_config.ood_energy_threshold)
                 ),
-                top_k=self._base_config.top_k,
+                top_k=int(ov.get("top_k", self._base_config.top_k)),
             )
         return self._active_hash
 

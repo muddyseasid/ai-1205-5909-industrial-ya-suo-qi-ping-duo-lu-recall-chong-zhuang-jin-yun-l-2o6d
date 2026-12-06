@@ -75,12 +75,23 @@ class GasSupplyJournalService:
         """Retrieve recent journal entries from SQLite WAL."""
         return self._ledger.recent_entries(limit=limit)
 
+    def get_overflow_rollup(
+        self,
+        depot_code: str | None = None,
+        config_hash: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        """Retrieve aggregated per-depot overflow buckets for audit reconciliation."""
+        return self._ledger.overflow_rollups(depot_code=depot_code, config_hash=config_hash, limit=limit)
+
     def export_snapshot(self, output_path: Path | str, limit: int = 50) -> JournalExportResult:
-        """Atomically export recent journal entries to JSON file."""
+        """Atomically export recent journal entries and overflow rollups to JSON file."""
         entries = self.get_recent_entries(limit=limit)
+        rollups = self.get_overflow_rollup(limit=limit)
         return self._ledger.export_atomic_snapshot(
             output_path=output_path,
             entries=entries,
             active_config_hash=self._active_config_hash,
             active_rule_version=self._active_rule_version,
+            overflow_rollups=rollups,
         )

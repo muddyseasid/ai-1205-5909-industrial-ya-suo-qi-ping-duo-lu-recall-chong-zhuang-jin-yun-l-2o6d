@@ -56,7 +56,8 @@ $$S_{\text{BM25}}(q, d) = \sum_{t \in q} w_{f(t)} \cdot \text{IDF}(t) \cdot \fra
 
 | 状态/原因码 | 触发条件 | 处理动作 |
 |---|---|---|
-| `DELIVERABLE_POOL_READY` | 存在至少 1 支通过水压与禁运门禁的候选气瓶 | 返回按 `ips_debiased_score` 降序排列的可用气瓶池 |
+| `DELIVERABLE_POOL_READY` | 存在至少 1 支通过水压与禁运门禁的候选气瓶 | 按 `ips_debiased_score` 降序返回至多 `min(query.top_k, config.top_k)` 支可配送气瓶 |
+| `TOP_K_OVERFLOW_DEFERRED` | 合规候选数超出采购请求条数上限 | 落选瓶保持 `deliverable=true` 并记入 `overflow_deferred`，不计入禁运拦截；台账按 `(depot, config_hash, 日)` 聚合留账 |
 | `EMPTY_CANDIDATE_POOL` | 稀疏与稠密召回均为空且非 OOD 异常查询 | 返回空列表与 `ndcg_at_k=0.0`，不产生除零错误 |
 | `ALL_BLOCKED_BY_HAZMAT` | 召回候选非空但 100% 被复检超期或禁运令拦截 | `deliverable_pool` 为空，完整保留 `blocked_intercepts` |
 | `OOD_QUERY_REJECTED` | 自由能高于阈值、未知奇异气体或非物理超高压 | 拒绝输出可配送池，记录拒识状态与自由能 |
@@ -64,3 +65,10 @@ $$S_{\text{BM25}}(q, d) = \sum_{t \in q} w_{f(t)} \cdot \text{IDF}(t) \cdot \fra
 | `RULE_WINDOW_OVERLAP` | 同仓库同气种多条禁运区间 `[from, to)` 发生交集 | 标记冲突并按 `(-priority, rule_id)` 确定性裁决 |
 | `STALE_VERSION` | 乐观锁提交的 `expected_version != active_version` | 回滚事务并返回 HTTP `409 Conflict` |
 | `CONFIG_HASH_MISMATCH` | 下游门禁或台账收到与当前 `config_hash` 不符的请求 | 拒绝使用陈旧策略缓存并抛出校验异常 |
+
+## 4. 落选瓶聚合留账与策略指纹切换
+
+- **接口条数上限**：融合层以 `effective_top_k = min(query.top_k, config.top_k)` 截断可配送池，采购请求的条数上限优先于系统上限。
+- **全量候选对账**：守恒不变量扩展为 `total_candidates_evaluated == deliverable + blocked + overflow`；落选瓶不计入 `blocked_intercepts`。
+- **聚合留账**：每条台账记录仅写 `overflow_count`、排序落选瓶 ID 列表与 SHA-256 摘要（1 行/查询）；`supply_overflow_rollup` 表按 `(depot_code, config_hash, bucket_day)` UPSERT 聚合落选瓶并集——同仓高峰连续 `top_k=1` 请求只反复更新同一聚合行，复核可按仓库直接查询落选瓶集合。
+- **策略指纹切换**：`calibration_override` 支持 `sparse_weight / dense_weight / top_k` 覆盖；发布后新 `config_hash` 同步广播至门禁、融合与台账，融合次序按新权重重算，接口与台账在同一事务边界内切换到同一策略指纹。

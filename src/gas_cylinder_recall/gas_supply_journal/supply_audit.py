@@ -45,13 +45,19 @@ def _candidate_to_audit_dict(cand: MergedCylinderCandidate) -> dict[str, object]
     }
 
 
-def build_journal_entry(outcome: MergedRecallOutcome) -> SupplyJournalEntry:
+def build_journal_entry(outcome: MergedRecallOutcome, recorded_at: str | None = None) -> SupplyJournalEntry:
     """Transform MergedRecallOutcome into SupplyJournalEntry with conservation verification."""
     deliverable_dicts = tuple(_candidate_to_audit_dict(c) for c in outcome.deliverable_pool)
     blocked_dicts = tuple(_candidate_to_audit_dict(c) for c in outcome.blocked_intercepts)
     deliverable_cnt = len(deliverable_dicts)
     blocked_cnt = len(blocked_dicts)
-    conservation_ok = outcome.total_candidates_evaluated == (deliverable_cnt + blocked_cnt)
+    # Deferred overflow cylinders stay compliant (never hazmat-blocked); the ledger
+    # reconciles them as a compact sorted ID set plus digest instead of per-bottle rows.
+    overflow_ids = tuple(sorted(c.cylinder_id for c in outcome.overflow_deferred))
+    overflow_cnt = len(overflow_ids)
+    conservation_ok = outcome.total_candidates_evaluated == (
+        deliverable_cnt + blocked_cnt + overflow_cnt
+    )
     entry_id = f"JRN-{outcome.query_id}-{uuid.uuid4().hex[:10]}"
 
     return SupplyJournalEntry(
@@ -69,7 +75,28 @@ def build_journal_entry(outcome: MergedRecallOutcome) -> SupplyJournalEntry:
         deliverable_cylinders=deliverable_dicts,
         blocked_cylinders=blocked_dicts,
         conservation_ok=conservation_ok,
-        recorded_at=_utc_now_iso(),
+        recorded_at=recorded_at or _utc_now_iso(),
+        overflow_count=overflow_cnt,
+        overflow_cylinder_ids=overflow_ids,
+        overflow_digest=compute_canonical_hash(list(overflow_ids)),
+    )
+
+
+def build_overflow_segments(outcome: MergedRecallOutcome, recorded_at: str) -> tuple[dict[str, object], ...]:
+    """Group deferred overflow cylinder IDs by depot for rollup aggregation."""
+    by_depot: dict[str, set[str]] = {}
+    for cand in outcome.overflow_deferred:
+        by_depot.setdefault(cand.depot_code, set()).add(cand.cylinder_id)
+    return tuple(
+        {
+            "depot_code": depot,
+            "config_hash": outcome.config_hash,
+            "bucket_day": recorded_at[:10],
+            "cylinder_ids": sorted(ids),
+            "query_id": outcome.query_id,
+            "recorded_at": recorded_at,
+        }
+        for depot, ids in sorted(by_depot.items())
     )
 
 
@@ -80,14 +107,29 @@ class SupplyJournalLedger:
         self._store = store
 
     def record(self, outcome: MergedRecallOutcome) -> SupplyJournalEntry:
-        """Persist journal entry to SQLite WAL."""
-        entry = build_journal_entry(outcome)
-        self._store.append_journal_entry(entry.to_dict())
+        """Persist journal entry and depot overflow rollups to SQLite WAL atomically."""
+        recorded_at = _utc_now_iso()
+        entry = build_journal_entry(outcome, recorded_at=recorded_at)
+        segments = build_overflow_segments(outcome, recorded_at)
+        self._store.append_journal_entry(entry.to_dict(), overflow_segments=segments)
         return entry
 
     def recent_entries(self, limit: int = 20) -> list[dict[str, object]]:
         """Query recent journal entries from SQLite WAL."""
         return self._store.fetch_recent_journal(limit=limit)
+
+    def overflow_rollups(
+        self,
+        depot_code: str | None = None,
+        config_hash: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        """Query aggregated per-depot overflow rollup buckets for audits."""
+        return self._store.fetch_overflow_rollup(
+            depot_code=depot_code,
+            config_hash=config_hash,
+            limit=limit,
+        )
 
     def export_atomic_snapshot(
         self,
@@ -95,11 +137,14 @@ class SupplyJournalLedger:
         entries: Iterable[dict[str, object]],
         active_config_hash: str,
         active_rule_version: int,
+        overflow_rollups: Iterable[dict[str, object]] = (),
     ) -> JournalExportResult:
         """Write consolidated supply & embargo intercept ledger atomically to JSON."""
         entry_list = list(entries)
+        rollup_list = list(overflow_rollups)
         total_deliverable = sum(int(e.get("deliverable_count", 0)) for e in entry_list)
         total_blocked = sum(int(e.get("blocked_count", 0)) for e in entry_list)
+        total_overflow = sum(int(e.get("overflow_count", 0)) for e in entry_list)
         total_ood = sum(1 for e in entry_list if bool(e.get("ood_rejected", False)))
 
         snapshot_payload = {
@@ -111,9 +156,12 @@ class SupplyJournalLedger:
                 "entry_count": len(entry_list),
                 "total_deliverable": total_deliverable,
                 "total_blocked": total_blocked,
+                "total_overflow": total_overflow,
                 "total_ood_rejected": total_ood,
+                "overflow_rollup_count": len(rollup_list),
             },
             "entries": entry_list,
+            "overflow_rollups": rollup_list,
         }
         dest = atomic_write_json(output_path, snapshot_payload)
         digest = compute_canonical_hash(snapshot_payload)
@@ -127,6 +175,8 @@ class SupplyJournalLedger:
                 "entry_count": len(entry_list),
                 "total_deliverable": total_deliverable,
                 "total_blocked": total_blocked,
+                "total_overflow": total_overflow,
                 "total_ood_rejected": total_ood,
+                "overflow_rollup_count": len(rollup_list),
             },
         )

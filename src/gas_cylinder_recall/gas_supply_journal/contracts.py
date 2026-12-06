@@ -35,6 +35,9 @@ class SupplyJournalEntry:
     blocked_cylinders: tuple[dict[str, object], ...]
     conservation_ok: bool
     recorded_at: str
+    overflow_count: int = 0
+    overflow_cylinder_ids: tuple[str, ...] = field(default_factory=tuple)
+    overflow_digest: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """Serialize entry to JSON-safe dictionary."""
@@ -54,6 +57,45 @@ class SupplyJournalEntry:
             "blocked_cylinders": list(self.blocked_cylinders),
             "conservation_ok": self.conservation_ok,
             "recorded_at": self.recorded_at,
+            "overflow_count": self.overflow_count,
+            "overflow_cylinder_ids": list(self.overflow_cylinder_ids),
+            "overflow_digest": self.overflow_digest,
+        }
+
+
+@dataclass(frozen=True)
+class OverflowRollupRecord:
+    """Aggregated per-depot overflow ledger bucket for deferred compliant cylinders.
+
+    One row per (depot_code, config_hash, bucket_day) absorbs repeated peak-hour
+    top-k-capped requests, so audits can recover deferred cylinder membership
+    without per-bottle journal writes.
+    """
+
+    depot_code: str
+    config_hash: str
+    bucket_day: str
+    event_count: int
+    deferred_total: int
+    cylinder_ids: tuple[str, ...]
+    rollup_digest: str
+    first_query_id: str
+    last_query_id: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize rollup record to JSON-safe dictionary."""
+        return {
+            "depot_code": self.depot_code,
+            "config_hash": self.config_hash,
+            "bucket_day": self.bucket_day,
+            "event_count": self.event_count,
+            "deferred_total": self.deferred_total,
+            "cylinder_ids": list(self.cylinder_ids),
+            "rollup_digest": self.rollup_digest,
+            "first_query_id": self.first_query_id,
+            "last_query_id": self.last_query_id,
+            "updated_at": self.updated_at,
         }
 
 
